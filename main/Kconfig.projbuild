@@ -13,7 +13,7 @@ menu "LoRa Mesh OTA Ayarlari"
 
     config OTA_FIRMWARE_URL
         string "Firmware .bin URL (GitHub Releases)"
-        default "https://github.com/<kullanici>/<repo>/releases/latest/download/lora_mesh.bin"
+        default "https://github.com/SamedKara61/lora_mesh/releases/latest/download/lora_mesh.bin"
         help
             Ornek: https://github.com/<kullanici>/<repo>/releases/latest/download/lora_mesh.bin
             "latest/download" GitHub'da her yeni Release'te otomatik olarak

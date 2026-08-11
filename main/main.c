@@ -10,6 +10,14 @@
 #include "esp_random.h"
 #include "nvs_flash.h"
 
+#include "esp_wifi.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "esp_https_ota.h"
+#include "esp_http_client.h"
+#include "esp_crt_bundle.h"
+#include "esp_ota_ops.h"
+
 #include "sx127x.h"
 
 #include "nimble/nimble_port.h"
@@ -260,6 +268,109 @@ static void loraWatchdogTask(void *arg)
     }
 }
 
+// ================= TASK: WiFi + GitHub OTA guncelleme =================
+// Cihazin normalde WiFi'si kapali (BLE+LoRa yeterli); sadece BLE'den
+// "UPDATE" komutu geldiginde WiFi'ye baglanip GitHub Release'teki .bin'i
+// indirir, basariliysa yeniden baslar.
+static EventGroupHandle_t wifiEventGroup;
+#define WIFI_CONNECTED_BIT BIT0
+#define WIFI_FAIL_BIT      BIT1
+
+static SemaphoreHandle_t otaTriggerSem;
+static volatile bool otaInProgress = false;
+
+static void wifiEventHandler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        xEventGroupSetBits(wifiEventGroup, WIFI_FAIL_BIT);
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        xEventGroupSetBits(wifiEventGroup, WIFI_CONNECTED_BIT);
+    }
+}
+
+static void wifiStackInit(void)
+{
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_netif_create_default_wifi_sta();
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifiEventHandler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifiEventHandler, NULL));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+
+    wifiEventGroup = xEventGroupCreate();
+}
+
+static bool wifiConnectBlocking(void)
+{
+    wifi_config_t wifiConfig = {0};
+    strncpy((char *)wifiConfig.sta.ssid, CONFIG_OTA_WIFI_SSID, sizeof(wifiConfig.sta.ssid) - 1);
+    strncpy((char *)wifiConfig.sta.password, CONFIG_OTA_WIFI_PASSWORD, sizeof(wifiConfig.sta.password) - 1);
+
+    xEventGroupClearBits(wifiEventGroup, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifiConfig));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    esp_wifi_connect();
+
+    EventBits_t bits = xEventGroupWaitBits(wifiEventGroup, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
+                                            pdFALSE, pdFALSE, pdMS_TO_TICKS(15000));
+    return (bits & WIFI_CONNECTED_BIT) != 0;
+}
+
+static void wifiDisconnectAndStop(void)
+{
+    esp_wifi_disconnect();
+    esp_wifi_stop();
+}
+
+static void otaTask(void *arg)
+{
+    for (;;) {
+        if (xSemaphoreTake(otaTriggerSem, portMAX_DELAY) != pdTRUE) continue;
+        if (otaInProgress) continue;
+        otaInProgress = true;
+
+        if (strlen(CONFIG_OTA_WIFI_SSID) == 0) {
+            ESP_LOGE(TAG, "OTA icin WiFi SSID ayarlanmamis (idf.py menuconfig -> LoRa Mesh OTA Ayarlari)");
+            otaInProgress = false;
+            continue;
+        }
+
+        ESP_LOGI(TAG, "OTA guncelleme baslatiliyor, WiFi'ye baglaniliyor...");
+        if (!wifiConnectBlocking()) {
+            ESP_LOGE(TAG, "WiFi baglantisi kurulamadi, OTA iptal edildi");
+            wifiDisconnectAndStop();
+            otaInProgress = false;
+            continue;
+        }
+
+        ESP_LOGI(TAG, "WiFi baglandi, firmware indiriliyor: %s", CONFIG_OTA_FIRMWARE_URL);
+        esp_http_client_config_t httpCfg = {
+            .url = CONFIG_OTA_FIRMWARE_URL,
+            .crt_bundle_attach = esp_crt_bundle_attach,
+            .keep_alive_enable = true,
+            .timeout_ms = 15000,
+        };
+        esp_https_ota_config_t otaCfg = {
+            .http_config = &httpCfg,
+        };
+
+        esp_err_t err = esp_https_ota(&otaCfg);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "OTA basarili, yeniden baslatiliyor...");
+            wifiDisconnectAndStop();
+            vTaskDelay(pdMS_TO_TICKS(500));
+            esp_restart();
+        } else {
+            ESP_LOGE(TAG, "OTA basarisiz: %s", esp_err_to_name(err));
+            wifiDisconnectAndStop();
+        }
+        otaInProgress = false;
+    }
+}
+
 // ================= TASK: LoRa -> BLE bildirim =================
 static void bleNotifyTask(void *arg)
 {
@@ -282,6 +393,8 @@ static void bleNotifyTask(void *arg)
 #define SVC_UUID       0xFFFF
 #define CHR_WRITE_UUID 0xFF01
 #define CHR_NOTIFY_UUID 0xFF02
+#define CHR_OTA_UUID    0xFF03  // write: "UPDATE" -> GitHub'dan OTA baslat
+#define CHR_VERSION_UUID 0xFF04 // read: calisan firmware versiyonu
 
 static int gatt_write_cb(uint16_t conn_handle, uint16_t attr_handle,
                           struct ble_gatt_access_ctxt *ctxt, void *arg)
@@ -307,6 +420,37 @@ static int gatt_notify_cb(uint16_t conn_handle, uint16_t attr_handle,
     return 0;
 }
 
+static int gatt_ota_write_cb(uint16_t conn_handle, uint16_t attr_handle,
+                              struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return 0;
+
+    uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+    char cmd[16] = {0};
+    if (len == 0 || len >= sizeof(cmd)) return 0;
+    ble_hs_mbuf_to_flat(ctxt->om, cmd, sizeof(cmd) - 1, &len);
+    cmd[len] = '\0';
+
+    if (strcmp(cmd, "UPDATE") == 0) {
+        ESP_LOGI(TAG, "BLE'den OTA guncelleme komutu alindi");
+        xSemaphoreGive(otaTriggerSem);
+    }
+    return 0;
+}
+
+static int gatt_version_read_cb(uint16_t conn_handle, uint16_t attr_handle,
+                                 struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) return 0;
+
+    esp_app_desc_t appDesc;
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    if (esp_ota_get_partition_description(running, &appDesc) == ESP_OK) {
+        os_mbuf_append(ctxt->om, appDesc.version, strlen(appDesc.version));
+    }
+    return 0;
+}
+
 static const struct ble_gatt_svc_def gatt_svcs[] = {
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
@@ -322,6 +466,16 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
                 .access_cb = gatt_notify_cb,
                 .val_handle = &notifyValHandle,
                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
+            },
+            {
+                .uuid = BLE_UUID16_DECLARE(CHR_OTA_UUID),
+                .access_cb = gatt_ota_write_cb,
+                .flags = BLE_GATT_CHR_F_WRITE,
+            },
+            {
+                .uuid = BLE_UUID16_DECLARE(CHR_VERSION_UUID),
+                .access_cb = gatt_version_read_cb,
+                .flags = BLE_GATT_CHR_F_READ,
             },
             { 0 },
         },
@@ -404,6 +558,8 @@ void app_main(void)
     bleToLoraQueue = xQueueCreate(10, sizeof(ble_msg_t));
     loraToBleQueue = xQueueCreate(10, sizeof(ble_msg_t));
     ackQueue       = xQueueCreate(10, 9);
+    otaTriggerSem  = xSemaphoreCreateBinary();
+    wifiStackInit();
 
     esp_err_t loraErr = sx127x_init(&lora, SPI2_HOST, PIN_SCK, PIN_MISO, PIN_MOSI, PIN_SS, PIN_RST, LORA_FREQ_HZ);
     if (loraErr == ESP_OK) {
@@ -433,4 +589,5 @@ void app_main(void)
     xTaskCreate(loraTxTask,       "lora_tx", 4096, NULL, 5, NULL);
     xTaskCreate(loraWatchdogTask, "lora_wd", 3072, NULL, 3, NULL);
     xTaskCreate(bleNotifyTask,    "ble_tx",  3072, NULL, 4, NULL);
+    xTaskCreate(otaTask,          "ota",     8192, NULL, 2, NULL);
 }
