@@ -1,0 +1,22 @@
+menu "LoRa Mesh OTA Ayarlari"
+
+    config OTA_WIFI_SSID
+        string "OTA icin WiFi SSID"
+        default ""
+        help
+            Cihaz sadece BLE'den guncelleme komutu geldiginde bu aga baglanir,
+            GitHub'dan firmware indirir ve baglantiyi keser.
+
+    config OTA_WIFI_PASSWORD
+        string "OTA icin WiFi sifresi"
+        default ""
+
+    config OTA_FIRMWARE_URL
+        string "Firmware .bin URL (GitHub Releases)"
+        default "https://github.com/<kullanici>/<repo>/releases/latest/download/lora_mesh.bin"
+        help
+            Ornek: https://github.com/<kullanici>/<repo>/releases/latest/download/lora_mesh.bin
+            "latest/download" GitHub'da her yeni Release'te otomatik olarak
+            en son surume isaret eder, URL'yi degistirmeye gerek kalmaz.
+
+endmenu
