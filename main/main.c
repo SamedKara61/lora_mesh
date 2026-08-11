@@ -13,6 +13,7 @@
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
+#include "esp_netif_sntp.h"
 #include "esp_https_ota.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
@@ -325,6 +326,18 @@ static void wifiDisconnectAndStop(void)
     esp_wifi_stop();
 }
 
+// esp_https_ota, GitHub'in TLS sertifikasinin tarih araligini dogrular;
+// cihaz saati WiFi baglandiktan hemen sonra hala 1970'te oldugu icin
+// SNTP ile senkronize etmeden OTA denemek "ESP_FAIL" ile basarisiz olur.
+static bool syncTimeViaSntp(void)
+{
+    esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+    esp_netif_sntp_init(&config);
+    esp_err_t err = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(10000));
+    esp_netif_sntp_deinit();
+    return err == ESP_OK;
+}
+
 static void otaTask(void *arg)
 {
     for (;;) {
@@ -346,12 +359,26 @@ static void otaTask(void *arg)
             continue;
         }
 
+        ESP_LOGI(TAG, "WiFi baglandi, saat senkronize ediliyor (SNTP)...");
+        if (!syncTimeViaSntp()) {
+            ESP_LOGE(TAG, "SNTP senkronizasyonu basarisiz, OTA iptal edildi");
+            wifiDisconnectAndStop();
+            otaInProgress = false;
+            continue;
+        }
+
         ESP_LOGI(TAG, "WiFi baglandi, firmware indiriliyor: %s", CONFIG_OTA_FIRMWARE_URL);
+        // GitHub "latest" linki once github.com'a, oradan da imzali/uzun bir
+        // Location basligi ile CDN'e yonlendiriyor; varsayilan 512 baytlik
+        // http client tamponu bu basligi sigdiramayip "Out of buffer" ile
+        // dusuyordu, bu yuzden tampon buyutuldu.
         esp_http_client_config_t httpCfg = {
             .url = CONFIG_OTA_FIRMWARE_URL,
             .crt_bundle_attach = esp_crt_bundle_attach,
             .keep_alive_enable = true,
             .timeout_ms = 15000,
+            .buffer_size = 4096,
+            .buffer_size_tx = 1024,
         };
         esp_https_ota_config_t otaCfg = {
             .http_config = &httpCfg,
