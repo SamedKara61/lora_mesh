@@ -337,6 +337,14 @@ static void wifiEventHandler(void *arg, esp_event_base_t base, int32_t id, void 
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         if (staConfigured) esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_START) {
+        // NAT ancak AP arayuzu ayaga kalktiktan sonra acilabilir;
+        // daha erken cagrilirsa esp_netif_napt_enable hata doner.
+        if (apConfigured && apNetif) {
+            esp_err_t err = esp_netif_napt_enable(apNetif);
+            ESP_LOGI(TAG, "Cogaltici NAT %s", err == ESP_OK ? "aktif: internet paylasiliyor" : "ACILAMADI");
+            applyRepeaterDns();
+        }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         staConnected = false;
         xEventGroupSetBits(wifiEventGroup, WIFI_FAIL_BIT);
@@ -410,10 +418,7 @@ static void startWifiFromConfig(void)
     if (staConfigured) esp_wifi_connect(); // start eventi kacirildiysa; hata zararsiz
 
     if (apConfigured) {
-        esp_err_t err = esp_netif_napt_enable(apNetif);
-        ESP_LOGI(TAG, "Cogaltici yayini '%s' %s", apSsid,
-                 err == ESP_OK ? "acildi (NAT aktif)" : "acildi ama NAT ACILAMADI");
-        if (staConnected) applyRepeaterDns();
+        ESP_LOGI(TAG, "Cogaltici yayini '%s' aciliyor (NAT, AP ayaga kalkinca etkinlesir)", apSsid);
     }
 }
 
